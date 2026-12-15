@@ -370,9 +370,22 @@ impl Account {
     }
 
     pub async fn logout_remote(&self) {
+        self.logout_remote_with_cookie(&self.user.cookie_string()).await;
+    }
+
+    /// 用退出前快照的 cookie 做远程退出：本地登录态已先清除落盘，
+    /// 远程请求慢/失败/进程被杀都不影响退出持久化。
+    pub async fn logout_remote_with_cookie(&self, cookie: &str) {
+        if cookie.is_empty() {
+            return;
+        }
         if let Ok(q) = self.params().await {
             let body = b"{}";
-            let mut h = self.headers();
+            let mut h = vec![
+                ("User-Agent".into(), self.devices.profile().ua.clone()),
+                ("Accept".into(), "application/json; charset=UTF-8".into()),
+                ("Cookie".into(), cookie.to_string()),
+            ];
             h.push(("Content-Type".into(), "application/json; charset=UTF-8".into()));
             h.push(("x-ss-stub".into(), hex::encode_upper(md5_bytes(body))));
             let u = format!("{APP_HOST}/passport/user/logout/?{}", encode_params(&q));
