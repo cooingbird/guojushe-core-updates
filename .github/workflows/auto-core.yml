@@ -51,10 +51,20 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          yes | "$SDKMANAGER" "ndk;26.3.11579264" >/dev/null
-          NDK="$SDK_ROOT/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # Prefer the runner's preinstalled NDK; sdkmanager install failed on
+          # first run (exit 1, output hidden) and is slow. Only install if absent.
+          NDK_HOME=$(ls -d "$SDK_ROOT"/ndk/*/ 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$NDK_HOME" ] || [ ! -x "${NDK_HOME}toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null
+            yes | "$SDKMANAGER" "ndk;26.3.11579264"
+            set -o pipefail
+            NDK_HOME="$SDK_ROOT/ndk/26.3.11579264/"
+          fi
+          NDK="${NDK_HOME}toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "using NDK: $NDK_HOME"
+          ls "$NDK" | grep -E '^(aarch64|armv7a)-linux-android.*-clang$' | head
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/aarch64-linux-android23-clang"
           export CC_aarch64_linux_android="$NDK/aarch64-linux-android23-clang" AR_aarch64_linux_android="$NDK/llvm-ar"
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK/armv7a-linux-androideabi23-clang"
