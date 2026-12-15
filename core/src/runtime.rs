@@ -1164,13 +1164,22 @@ impl AppCore {
         slot_id: &str,
         acct: &Arc<Account>,
     ) -> Result<Value, String> {
-        if acct.user.logged_in() {
-            acct.flush_dirty_progress().await;
-            acct.logout_remote().await;
-        }
+        // 先本地清除并落盘（退出立即持久化），远程退出用 cookie 快照后台 best-effort；
+        // 旧顺序把本地清理放在两次网络等待之后，卡顿时杀进程会让登录态完整保留。
+        let cookie = if acct.user.logged_in() {
+            acct.user.cookie_string()
+        } else {
+            String::new()
+        };
         acct.user.clear();
         acct.clear_local_library();
         vault.finish_logout_slot(slot_id);
+        if !cookie.is_empty() {
+            let acct2 = acct.clone();
+            tokio::spawn(async move {
+                acct2.logout_remote_with_cookie(&cookie).await;
+            });
+        }
         Ok(json!({ "ok": true, "accounts": vault.list_json()["accounts"] }))
     }
 
