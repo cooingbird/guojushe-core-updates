@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "abiVersion": 1,
+  "version": "1.4.1",
+  "notes": "果剧社合并核心 1.4.1：上游 Core 1.4.0 + calendar.list/预约。",
+  "update": true,
+  "capabilities": [
+    "accounts.list",
+    "accounts.remove",
+    "accounts.switch",
+    "book.info",
+    "calendar.list",
+    "category.list",
+    "category.options",
+    "comments",
+    "core.capabilities",
+    "core.info",
+    "core.update.check",
+    "core.update.status",
+    "creator.works",
+    "danmaku",
+    "detail",
+    "favorite.set",
+    "favorites.list",
+    "foryou",
+    "history.delete",
+    "history.list",
+    "home",
+    "login.phone.login",
+    "login.phone.send",
+    "login.phone.verify",
+    "login.qr.poll",
+    "login.qr.start",
+    "logout",
+    "me",
+    "play",
+    "progress.report",
+    "rank",
+    "related.works",
+    "reservation.set",
+    "reservations.list",
+    "search",
+    "seasons",
+    "suggest"
+  ],
+  "artifacts": {
+    "android-arm64-v8a": {
+      "filename": "liblvguo_core-android-arm64-v8a.so",
+      "url": "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.4.1/liblvguo_core-android-arm64-v8a.so",
+      "sha256": "bab46067777909f8cc953dec772dbeae5b649f83cec0df40c742a588e3d9bc14",
+      "size": 5423208
+    },
+    "android-armeabi-v7a": {
+      "filename": "liblvguo_core-android-armeabi-v7a.so",
+      "url": "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.4.1/liblvguo_core-android-armeabi-v7a.so",
+      "sha256": "f5a18820e739d8515872a2a79ca40e612cbaa7ab6cb460f355663b78fd5a869b",
+      "size": 3445492
+    }
+  }
+}
