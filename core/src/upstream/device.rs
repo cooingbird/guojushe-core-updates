@@ -12,6 +12,7 @@ use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -658,6 +659,8 @@ pub fn is_digits(s: &str) -> bool {
 pub struct UserJar {
     path: PathBuf,
     jar: Mutex<HashMap<String, String>>,
+    /// 退出后置位：拒绝在途请求的 Set-Cookie 把已清除的登录态写回，直到下次登录 set()。
+    cleared: AtomicBool,
 }
 
 impl UserJar {
@@ -675,6 +678,7 @@ impl UserJar {
         Self {
             path,
             jar: Mutex::new(jar),
+            cleared: AtomicBool::new(false),
         }
     }
 
@@ -707,6 +711,9 @@ impl UserJar {
     }
 
     pub fn absorb(&self, set_cookies: &[String]) -> bool {
+        if self.cleared.load(Ordering::SeqCst) {
+            return false;
+        }
         let mut changed = false;
         let mut g = self.jar.lock().unwrap();
         for c in set_cookies {
@@ -731,6 +738,7 @@ impl UserJar {
     }
 
     pub fn set(&self, jar: HashMap<String, String>) {
+        self.cleared.store(false, Ordering::SeqCst);
         let mut g = self.jar.lock().unwrap();
         *g = jar;
         self.save_locked(&g);
@@ -741,9 +749,18 @@ impl UserJar {
     }
 
     pub fn clear(&self) {
+        self.cleared.store(true, Ordering::SeqCst);
         let mut g = self.jar.lock().unwrap();
         g.clear();
+        // 主文件与 .bak 双写同一份登录态，必须一起删；
+        // 只删主文件时冷启动会从 .bak 复活已退出的账号（3.3.36 修复）。
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("json.bak"));
+        let _ = std::fs::remove_file(format!("{}.tmp", self.path.to_string_lossy()));
+        let _ = std::fs::remove_file(format!(
+            "{}.tmp",
+            self.path.with_extension("json.bak").to_string_lossy()
+        ));
     }
 
     pub fn days_left(&self) -> i32 {
