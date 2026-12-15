@@ -1,0 +1,97 @@
+name: 自动合并上游 Core 并发布
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: auto-core
+  cancel-in-progress: false
+jobs:
+  auto-core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查上游并三方合并
+        id: merge
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/Amor5207/lvguo-core.git /tmp/upstream
+          NEW_SHA=$(git -C /tmp/upstream rev-parse HEAD)
+          OLD_SHA=$(cat upstream.lock)
+          echo "upstream $OLD_SHA -> $NEW_SHA"
+          if [ "$NEW_SHA" = "$OLD_SHA" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git -C /tmp/upstream worktree add -q /tmp/base "$OLD_SHA" 2>/dev/null || { git -C /tmp/upstream fetch -q --unshallow || true; git -C /tmp/upstream worktree add -q /tmp/base "$OLD_SHA"; }
+          set +e; python3 scripts/merge_upstream.py /tmp/base /tmp/upstream; RC=$?; set -e
+          if [ $RC -eq 1 ]; then echo "::error::合并冲突，未发布，旧 manifest 不变"; exit 1; fi
+          # own version = max(upstream, current) patch+1, monotonic
+          python3 - <<'PY'
+          import json,re,pathlib
+          up=pathlib.Path('/tmp/upstream/core/Cargo.toml').read_text()
+          uv=re.search(r'(?m)^version\s*=\s*"([\d.]+)"',up).group(1)
+          cur=json.load(open('manifest.json'))['version']
+          def t(v): return tuple(int(x) for x in v.split('.'))
+          base=max(t(uv),t(cur)); new=f"{base[0]}.{base[1]}.{base[2]+1}"
+          p=pathlib.Path('core/Cargo.toml'); s=p.read_text()
+          p.write_text(re.sub(r'(?m)^version\s*=\s*"[\d.]+"',f'version = "{new}"',s,count=1))
+          open('/tmp/new_version','w').write(new); print('new version',new)
+          PY
+          echo "$NEW_SHA" > upstream.lock
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "version=$(cat /tmp/new_version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: 编译双 ABI 并校验 37 个必需 action
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          yes | "$SDKMANAGER" "ndk;26.3.11579264" >/dev/null
+          NDK="$SDK_ROOT/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/aarch64-linux-android23-clang"
+          export CC_aarch64_linux_android="$NDK/aarch64-linux-android23-clang" AR_aarch64_linux_android="$NDK/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK/armv7a-linux-androideabi23-clang"
+          export CC_armv7_linux_androideabi="$NDK/armv7a-linux-androideabi23-clang" AR_armv7_linux_androideabi="$NDK/llvm-ar"
+          cargo build -p lvguo-core --release --target aarch64-linux-android
+          cargo build -p lvguo-core --release --target armv7-linux-androideabi
+          mkdir -p out
+          cp target/aarch64-linux-android/release/liblvguo_core.so out/liblvguo_core-android-arm64-v8a.so
+          cp target/armv7-linux-androideabi/release/liblvguo_core.so out/liblvguo_core-android-armeabi-v7a.so
+          python3 - <<'PY'
+          import json,sys
+          caps=json.load(open('manifest.json'))['capabilities']
+          assert len(caps)==37 and 'calendar.list' in caps, caps
+          for f in ['out/liblvguo_core-android-arm64-v8a.so','out/liblvguo_core-android-armeabi-v7a.so']:
+              data=open(f,'rb').read(); missing=[c for c in caps if c.encode() not in data]
+              if missing: print(f,'MISSING',missing); sys.exit(1)
+              print(f,'37 actions OK')
+          PY
+      - name: 发布 Release 并更新 manifest
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.merge.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "core-v$VER" out/*.so --title "Core $VER" --notes "自动合并上游 Core + 果剧社 calendar.list/预约" || gh release upload "core-v$VER" out/*.so --clobber
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          ver=os.environ['VER']; m=json.load(open('manifest.json')); m['version']=ver
+          m['notes']=f'果剧社合并核心 {ver}（自动合并上游 + calendar.list/预约）'
+          for abi,fn in [('android-arm64-v8a','liblvguo_core-android-arm64-v8a.so'),('android-armeabi-v7a','liblvguo_core-android-armeabi-v7a.so')]:
+              data=pathlib.Path('out',fn).read_bytes()
+              m['artifacts'][abi]={'filename':fn,'url':f'https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v{ver}/{fn}','sha256':hashlib.sha256(data).hexdigest(),'size':len(data)}
+          json.dump(m,open('manifest.json','w'),ensure_ascii=False,indent=2)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add core Cargo.toml Cargo.lock upstream.lock manifest.json
+          git commit -m "auto: merge upstream core, release $VER" || true
+          git push
