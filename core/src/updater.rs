@@ -28,6 +28,22 @@ use std::time::Duration;
 /// 热更目录名（位于 data_dir 下，仅存放单个最新 core 二进制文件与瞬态加载保护标记）。
 pub const CORE_HOT_DIR: &str = "core_hot";
 
+/// GitHub 下载三源（加速优先）：GH-Proxy 镜像 → GHFast 镜像 → GitHub 官方直连。
+/// 清单与 .so 下载都按此顺序自动尝试，失败/超时自动切下一源；
+/// 非 GitHub 地址不套镜像，只直连。
+pub fn github_download_candidates(url: &str) -> Vec<(String, String)> {
+    let u = url.trim();
+    if u.contains("github.com") || u.contains("githubusercontent.com") {
+        vec![
+            ("GH-Proxy 镜像".into(), format!("https://gh-proxy.com/{u}")),
+            ("GHFast 镜像".into(), format!("https://ghfast.top/{u}")),
+            ("GitHub 官方".into(), u.to_string()),
+        ]
+    } else {
+        vec![("直连".into(), u.to_string())]
+    }
+}
+
 /// 不兼容核心黑名单文件名（位于 core_hot 下，每行 `版本 sha256`）。
 const REJECTED_CORES_FILE: &str = "rejected_cores.txt";
 
@@ -248,22 +264,36 @@ impl UpdateProvider for HttpManifestProvider {
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
                 url::form_urlencoded::byte_serialize(current_version.as_bytes()).collect::<String>(),
             );
-            let resp = http
-                .get(&url)
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-                .map_err(|e| format!("检查更新失败: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("更新服务返回异常状态: HTTP {}", resp.status()));
+            // 三源自动切换：GH-Proxy → GHFast → GitHub 官方，单源 12 秒超时。
+            let mut last_err = String::new();
+            for (source, cand) in github_download_candidates(&url) {
+                let attempt = async {
+                    let resp = http
+                        .get(&cand)
+                        .timeout(Duration::from_secs(12))
+                        .send()
+                        .await
+                        .map_err(|e| format!("检查更新失败: {e}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("更新服务返回异常状态: HTTP {}", resp.status()));
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("读取更新清单失败: {e}"))?;
+                    if bytes.len() > 256 * 1024 {
+                        return Err("更新清单体积超出限制".into());
+                    }
+                    serde_json::from_slice::<CoreManifest>(&bytes)
+                        .map_err(|e| format!("解析更新清单失败: {e}"))
+                }
+                .await;
+                match attempt {
+                    Ok(manifest) => return Ok(Some(manifest)),
+                    Err(e) => last_err = format!("{source}: {e}"),
+                }
             }
-            let bytes = resp.bytes().await.map_err(|e| format!("读取更新清单失败: {e}"))?;
-            if bytes.len() > 256 * 1024 {
-                return Err("更新清单体积超出限制".into());
-            }
-            let manifest: CoreManifest =
-                serde_json::from_slice(&bytes).map_err(|e| format!("解析更新清单失败: {e}"))?;
-            Ok(Some(manifest))
+            Err(last_err)
         })
     }
 }
@@ -648,32 +678,52 @@ impl CoreUpdater {
             return Err("核心产物 SHA-256 校验摘要格式无效".into());
         }
 
-        let resp = self
-            .http
-            .get(&art.url)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .map_err(|e| format!("下载核心更新失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("下载核心失败: HTTP {}", resp.status()));
+        // 三源自动切换下载：GH-Proxy → GHFast → GitHub 官方；
+        // 单源 60 秒超时，任一源下载/校验失败自动换下一源，
+        // 只有三源全失败才报错（镜像坏包不会误拉黑版本）。
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut actual_sha = String::new();
+        let mut last_err = String::new();
+        for (source, cand) in github_download_candidates(&art.url) {
+            let attempt = async {
+                let resp = self
+                    .http
+                    .get(&cand)
+                    .timeout(Duration::from_secs(60))
+                    .send()
+                    .await
+                    .map_err(|e| format!("下载核心更新失败: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("下载核心失败: HTTP {}", resp.status()));
+                }
+                let b = resp.bytes().await.map_err(|e| format!("读取核心文件失败: {e}"))?;
+                if b.len() < 4096 || b.len() > 64 * 1024 * 1024 {
+                    return Err("下载的核心文件大小异常".into());
+                }
+                if art.size > 0 && b.len() as u64 != art.size {
+                    return Err("下载的核心文件字节数不匹配".into());
+                }
+                if !verify_binary_magic(&b) {
+                    return Err("下载的文件不是当前平台合法的动态库格式".into());
+                }
+                let sha = hex::encode(Sha256::digest(&b));
+                if sha != expected_sha {
+                    return Err("核心文件 SHA-256 校验失败".into());
+                }
+                Ok::<(Vec<u8>, String), String>((b.to_vec(), sha))
+            }
+            .await;
+            match attempt {
+                Ok((b, sha)) => {
+                    bytes = b;
+                    actual_sha = sha;
+                    break;
+                }
+                Err(e) => last_err = format!("{source}: {e}"),
+            }
         }
-        let bytes = resp.bytes().await.map_err(|e| format!("读取核心文件失败: {e}"))?;
-        if bytes.len() < 4096 || bytes.len() > 64 * 1024 * 1024 {
-            return Err("下载的核心文件大小异常".into());
-        }
-        if art.size > 0 && bytes.len() as u64 != art.size {
-            return Err("下载的核心文件字节数不匹配".into());
-        }
-        if !verify_binary_magic(&bytes) {
-            return Err("下载的文件不是当前平台合法的动态库格式".into());
-        }
-
-        let actual_sha = hex::encode(Sha256::digest(&bytes));
-        if actual_sha != expected_sha {
-            return Err(format!(
-                "核心文件 SHA-256 校验失败（期望 {expected_sha}，实际 {actual_sha}）"
-            ));
+        if bytes.is_empty() {
+            return Err(last_err);
         }
 
         // 能力校验在落盘/报「已更新」之前：只读扫描必需 action 字符串，
@@ -1024,6 +1074,23 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_candidates_accelerators_first() {
+        let c = github_download_candidates(
+            "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.4.2/liblvguo_core.so",
+        );
+        assert_eq!(c.len(), 3);
+        assert!(c[0].1.starts_with("https://gh-proxy.com/https://github.com/"));
+        assert!(c[1].1.starts_with("https://ghfast.top/https://github.com/"));
+        assert!(c[2].1.starts_with("https://github.com/"));
+        let raw = github_download_candidates(
+            "https://raw.githubusercontent.com/cooingbird/guojushe-core-updates/main/manifest.json",
+        );
+        assert_eq!(raw.len(), 3);
+        let other = github_download_candidates("https://example.com/core.so");
+        assert_eq!(other.len(), 1);
+    }
 
     #[test]
     fn version_compare_works() {
