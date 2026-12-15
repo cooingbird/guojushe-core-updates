@@ -665,6 +665,38 @@ mod tests {
     }
 
     #[test]
+    fn logout_default_account_does_not_resurrect_after_restart() {
+        // 回归：clear() 曾只删 session.json、漏删双写的 session.json.bak，
+        // 冷启动从备份复活已退出的 default 账号（3.3.36）。
+        let dir = temp_dir("logout_default");
+        let http = build_http_client(10);
+        let devices = Arc::new(DeviceStore::new(&dir, http.clone()));
+        let jar = UserJar::new(&dir);
+        jar.set(fake_cookies("cookie_a"));
+        assert!(dir.join("session.json").exists());
+        assert!(dir.join("session.json.bak").exists());
+
+        let vault = AccountVault::new(dir.clone(), http.clone(), devices.clone());
+        assert!(vault.active_account().user.logged_in());
+        vault.active_account().user.clear();
+        vault.finish_logout_slot(DEFAULT_ACCOUNT_ID);
+        assert!(!dir.join("session.json").exists());
+        assert!(!dir.join("session.json.bak").exists());
+        // 在途请求的 Set-Cookie 不得把登录态写回
+        assert!(!vault
+            .active_account()
+            .user
+            .absorb(&["sessionid=cookie_a".to_string()]));
+        assert!(!vault.active_account().user.logged_in());
+
+        // 模拟杀进程冷启动：仍是游客，账号列表为空
+        let vault2 = AccountVault::new(dir.clone(), http, devices);
+        assert!(!vault2.active_account().user.logged_in());
+        assert_eq!(vault2.list_json()["accounts"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dedups_same_uid_when_profile_synced_after_commit_login() {
         let dir = temp_dir("dedup_after_sync");
         let http = build_http_client(10);
