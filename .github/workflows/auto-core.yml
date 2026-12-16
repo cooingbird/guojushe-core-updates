@@ -27,14 +27,16 @@ jobs:
           git -C /tmp/upstream worktree add -q /tmp/base "$OLD_SHA" 2>/dev/null || { git -C /tmp/upstream fetch -q --unshallow || true; git -C /tmp/upstream worktree add -q /tmp/base "$OLD_SHA"; }
           set +e; python3 scripts/merge_upstream.py /tmp/base /tmp/upstream; RC=$?; set -e
           if [ $RC -eq 1 ]; then echo "::error::合并冲突，未发布，旧 manifest 不变"; exit 1; fi
-          # own version = max(upstream, current) patch+1, monotonic
+          # own version = max(upstream, manifest, own source) patch+1, monotonic;
+          # own source may be ahead of manifest (app built-in core), never publish below it
           python3 - <<'PY'
           import json,re,pathlib
           up=pathlib.Path('/tmp/upstream/core/Cargo.toml').read_text()
           uv=re.search(r'(?m)^version\s*=\s*"([\d.]+)"',up).group(1)
           cur=json.load(open('manifest.json'))['version']
+          own=re.search(r'(?m)^version\s*=\s*"([\d.]+)"',pathlib.Path('core/Cargo.toml').read_text()).group(1)
           def t(v): return tuple(int(x) for x in v.split('.'))
-          base=max(t(uv),t(cur)); new=f"{base[0]}.{base[1]}.{base[2]+1}"
+          base=max(t(uv),t(cur),t(own)); new=f"{base[0]}.{base[1]}.{base[2]+1}"
           p=pathlib.Path('core/Cargo.toml'); s=p.read_text()
           p.write_text(re.sub(r'(?m)^version\s*=\s*"[\d.]+"',f'version = "{new}"',s,count=1))
           open('/tmp/new_version','w').write(new); print('new version',new)
@@ -105,3 +107,35 @@ jobs:
           git add core Cargo.toml Cargo.lock upstream.lock manifest.json
           git commit -m "auto: merge upstream core, release $VER" || true
           git push
+      - name: 删除旧核心 Release 与 Tag（只保留最新）
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.merge.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Only runs after the publish step above succeeded (new Release created
+          # and manifest pushed). User rule: 每次发布新核心时旧核心一定删了.
+          KEEP="core-v$VER"
+          echo "keeping $KEEP, deleting older core releases/tags"
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r tag; do
+            case "$tag" in
+              core-v*)
+                if [ "$tag" != "$KEEP" ]; then
+                  echo "delete release+tag $tag"
+                  gh release delete "$tag" --yes --cleanup-tag
+                fi
+                ;;
+            esac
+          done
+          # Orphan core-v* tags left without a release
+          gh api "repos/${{ github.repository }}/git/matching-refs/tags/core-v" --jq '.[].ref' | while read -r ref; do
+            tag="${ref#refs/tags/}"
+            if [ "$tag" != "$KEEP" ]; then
+              echo "delete orphan tag $tag"
+              gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$tag"
+            fi
+          done
+          echo "remaining releases:"; gh release list --limit 100
+          echo "remaining core tags:"
+          gh api "repos/${{ github.repository }}/git/matching-refs/tags/core-v" --jq '.[].ref'

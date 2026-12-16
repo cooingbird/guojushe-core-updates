@@ -104,6 +104,20 @@ pub struct CastMember {
     pub intro: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SerialStatus {
+    /// 已完结（全 N 集）
+    Finished,
+    /// 连载中（更新至 N 集）
+    Ongoing,
+    /// 待上线（0 集 / 预约）
+    Upcoming,
+    /// 无法判断（字段缺失或冲突）
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
@@ -112,6 +126,12 @@ pub struct Detail {
     pub cover: String,
     pub intro: String,
     pub count: i32,
+    /// 剧集连载状态：finished / ongoing / upcoming / unknown
+    #[serde(default)]
+    pub serial_status: SerialStatus,
+    /// 上游原始状态文案（如「全215集」「更新至350集」），仅用于排查/兜底
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status_text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rating: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1358,11 +1378,15 @@ impl Content {
             }
         }
         let mut heat = String::new();
+        let mut subtitles = Vec::new();
         if let Some(arr) = vd["series_sub_title_list"].as_array() {
             for s in arr {
                 let t = jstr(s);
                 if let Some(rest) = t.strip_prefix("红果热度值") {
                     heat = rest.to_string();
+                }
+                if !t.trim().is_empty() {
+                    subtitles.push(t);
                 }
             }
         }
@@ -1508,12 +1532,22 @@ impl Content {
             }
         }
         let album_id = jstr(&vd["related_album_id"]);
+        let count = jnum(&vd["episode_cnt"]) as i32;
+        let raw_series_status = match &vd["series_status"] {
+            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        let (serial_status, status_text) =
+            infer_serial_status(count, episodes.is_empty(), raw_series_status, &subtitles);
         let d = Detail {
             id: id.to_string(),
             title: title.clone(),
             cover: img_url(&jstr(&vd["series_cover"])),
             intro,
-            count: jnum(&vd["episode_cnt"]) as i32,
+            count,
+            serial_status,
+            status_text,
             rating,
             heat,
             tag: jstr(&vd["video_tag_info"]["text"]),
@@ -5616,6 +5650,84 @@ fn reservation_id_of(row: &Value) -> String {
     String::new()
 }
 
+/// 判断文本里是否出现「全 N 集」（容忍空白与全角数字）。
+fn contains_full_episode_text(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '全' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+            let start = j;
+            while j < chars.len() && (chars[j].is_ascii_digit() || ('０'..='９').contains(&chars[j])) { j += 1; }
+            if j > start {
+                while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+                if j < chars.len() && chars[j] == '集' { return true; }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn serial_status_from_text(text: &str) -> Option<SerialStatus> {
+    let t = text.trim();
+    if t.is_empty() { return None; }
+    let ongoing = ["更新至", "更新到", "已更新", "连载"].iter().any(|k| t.contains(k));
+    let finished = t.contains("完结") || contains_full_episode_text(t);
+    match (finished, ongoing) {
+        (true, false) => Some(SerialStatus::Finished),
+        (false, true) => Some(SerialStatus::Ongoing),
+        _ => None,
+    }
+}
+
+/// 按「结构字段优先、文本兜底」推断剧集连载状态：
+/// 1. episode_cnt <= 0 且剧集列表为空 → upcoming；
+/// 2. series_status：0=连载中、1=已完结（其他值视为未知）；
+/// 3. series_sub_title_list 文本仅作兜底/交叉校验，冲突或无法识别 → unknown。
+pub(crate) fn infer_serial_status(
+    episode_cnt: i32,
+    episodes_empty: bool,
+    series_status: Option<i64>,
+    subtitles: &[String],
+) -> (SerialStatus, String) {
+    let mut status_text = String::new();
+    let mut text_state: Option<SerialStatus> = None;
+    let mut text_conflict = false;
+    for raw in subtitles {
+        let t = raw.trim();
+        if t.is_empty() { continue; }
+        if let Some(state) = serial_status_from_text(t) {
+            if status_text.is_empty() { status_text = t.to_string(); }
+            match text_state {
+                None => text_state = Some(state),
+                Some(prev) if prev != state => text_conflict = true,
+                _ => {}
+            }
+        }
+    }
+    if episode_cnt <= 0 && episodes_empty {
+        return (SerialStatus::Upcoming, status_text);
+    }
+    let numeric_state = match series_status {
+        Some(1) => Some(SerialStatus::Finished),
+        Some(0) => Some(SerialStatus::Ongoing),
+        _ => None,
+    };
+    let state = if text_conflict {
+        SerialStatus::Unknown
+    } else {
+        match (numeric_state, text_state) {
+            (Some(a), Some(b)) if a != b => SerialStatus::Unknown,
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => SerialStatus::Unknown,
+        }
+    };
+    (state, status_text)
+}
+
 fn creation_status_text(raw: &str) -> &'static str {
     match raw.trim() {
         "0" => "已完结",
@@ -7843,4 +7955,75 @@ fn sanitize_filter_ids_filters_dedups_and_caps() {
     assert_eq!(feed_recent_impr_gid(""), "");
     assert_eq!(feed_recent_impr_gid("101"), "101");
     assert_eq!(feed_recent_impr_gid("101,202,303"), "101");
+}
+
+#[cfg(test)]
+mod serial_status_tests {
+    use super::*;
+
+    fn subs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn finished_from_text_and_numeric_status() {
+        let (status, text) = infer_serial_status(215, false, Some(1), &subs(&["全215集", "红果热度值4717万"]));
+        assert_eq!(status, SerialStatus::Finished);
+        assert_eq!(text, "全215集");
+        assert_eq!(serde_json::to_string(&status).unwrap(), "\"finished\"");
+    }
+
+    #[test]
+    fn ongoing_from_text_and_numeric_status() {
+        let (status, text) = infer_serial_status(350, false, Some(0), &subs(&["更新至350集", "红果热度值5540万"]));
+        assert_eq!(status, SerialStatus::Ongoing);
+        assert_eq!(text, "更新至350集");
+        assert_eq!(serde_json::to_string(&status).unwrap(), "\"ongoing\"");
+    }
+
+    #[test]
+    fn zero_episodes_is_upcoming_even_when_status_says_finished() {
+        let (status, text) = infer_serial_status(0, true, Some(1), &subs(&["全0集"]));
+        assert_eq!(status, SerialStatus::Upcoming);
+        assert_eq!(text, "全0集");
+        assert_eq!(serde_json::to_string(&status).unwrap(), "\"upcoming\"");
+    }
+
+    #[test]
+    fn numeric_status_works_without_text() {
+        assert_eq!(infer_serial_status(80, false, Some(1), &[]).0, SerialStatus::Finished);
+        assert_eq!(infer_serial_status(80, false, Some(0), &[]).0, SerialStatus::Ongoing);
+        assert_eq!(infer_serial_status(80, false, Some(2), &[]).0, SerialStatus::Unknown);
+    }
+
+    #[test]
+    fn changed_text_wording_still_parses() {
+        assert_eq!(infer_serial_status(12, false, None, &subs(&["已更新至12集"])).0, SerialStatus::Ongoing);
+        assert_eq!(infer_serial_status(12, false, None, &subs(&["更新到12集"])).0, SerialStatus::Ongoing);
+        assert_eq!(infer_serial_status(12, false, None, &subs(&["连载中"])).0, SerialStatus::Ongoing);
+        assert_eq!(infer_serial_status(12, false, None, &subs(&["全 １２ 集"])).0, SerialStatus::Finished);
+        assert_eq!(infer_serial_status(12, false, None, &subs(&["已完结"])).0, SerialStatus::Finished);
+    }
+
+    #[test]
+    fn conflict_or_missing_signals_is_unknown() {
+        assert_eq!(infer_serial_status(80, false, Some(1), &subs(&["更新至80集"])).0, SerialStatus::Unknown);
+        assert_eq!(infer_serial_status(80, false, Some(0), &subs(&["全80集"])).0, SerialStatus::Unknown);
+        assert_eq!(infer_serial_status(80, false, None, &subs(&["热播中"])).0, SerialStatus::Unknown);
+        assert_eq!(infer_serial_status(80, false, None, &[]).0, SerialStatus::Unknown);
+        assert_eq!(serde_json::to_string(&SerialStatus::Unknown).unwrap(), "\"unknown\"");
+    }
+
+    #[test]
+    fn detail_serializes_serial_status_fields() {
+        let d = Detail {
+            id: "1".into(),
+            serial_status: SerialStatus::Ongoing,
+            status_text: "更新至12集".into(),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["serialStatus"], "ongoing");
+        assert_eq!(v["statusText"], "更新至12集");
+    }
 }

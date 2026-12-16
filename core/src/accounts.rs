@@ -451,13 +451,19 @@ impl AccountVault {
         (target_id, acct)
     }
 
-    /// 切换到指定已保存账号槽位。
+    /// 切换到指定已保存账号槽位，或切到 `guest` 游客槽位（保留所有已保存账号与登录态）。
     pub fn switch_to(&self, account_id: &str) -> Result<(String, Arc<Account>), String> {
         let id = account_id.trim();
-        if !is_valid_slot_id(id) || id == GUEST_ACCOUNT_ID {
+        if !is_valid_slot_id(id) {
             return Err("账号标识无效".to_string());
         }
         let mut g = self.inner.lock().unwrap();
+        if id == GUEST_ACCOUNT_ID {
+            let acct = self.load_slot_locked(&mut g, GUEST_ACCOUNT_ID);
+            g.index.active_id = GUEST_ACCOUNT_ID.to_string();
+            self.save_index_locked(&g.index);
+            return Ok((GUEST_ACCOUNT_ID.to_string(), acct));
+        }
         let exists = g.index.slots.iter().any(|s| s.id == id);
         if !exists {
             return Err("目标账号不存在或已移除".to_string());
@@ -485,15 +491,7 @@ impl AccountVault {
             let _ = std::fs::remove_dir_all(&dir);
         }
         if g.index.active_id == slot_id {
-            let def_logged = self
-                .load_slot_locked(&mut g, DEFAULT_ACCOUNT_ID)
-                .user
-                .logged_in();
-            g.index.active_id = if def_logged {
-                GUEST_ACCOUNT_ID.to_string()
-            } else {
-                DEFAULT_ACCOUNT_ID.to_string()
-            };
+            g.index.active_id = GUEST_ACCOUNT_ID.to_string();
         }
         self.save_index_locked(&g.index);
     }
@@ -515,15 +513,7 @@ impl AccountVault {
             let _ = std::fs::remove_dir_all(&dir);
         }
         if g.index.active_id == id {
-            let def_logged = self
-                .load_slot_locked(&mut g, DEFAULT_ACCOUNT_ID)
-                .user
-                .logged_in();
-            g.index.active_id = if def_logged {
-                GUEST_ACCOUNT_ID.to_string()
-            } else {
-                DEFAULT_ACCOUNT_ID.to_string()
-            };
+            g.index.active_id = GUEST_ACCOUNT_ID.to_string();
         }
         self.save_index_locked(&g.index);
         let active = g.index.active_id.clone();
@@ -697,6 +687,38 @@ mod tests {
     }
 
     #[test]
+    fn logout_default_does_not_restore_session_from_backup_on_restart() {
+        let dir = temp_dir("logout_backup");
+        let http = build_http_client(10);
+        let devices = Arc::new(DeviceStore::new(&dir, http.clone()));
+        let vault = AccountVault::new(dir.clone(), http.clone(), devices.clone());
+        let (id, acct) = vault.commit_login(
+            false,
+            fake_cookies("cookie_a"),
+            Some(&fake_profile("4001", "账号A")),
+        );
+        assert_eq!(id, DEFAULT_ACCOUNT_ID);
+        assert!(acct.user.logged_in());
+        assert!(dir.join("session.json").exists());
+        assert!(dir.join("session.json.bak").exists());
+
+        // 模拟 Core logout：清登录态、清本地库、移除槽位
+        vault.active_account().user.clear();
+        vault.active_account().clear_local_library();
+        vault.finish_logout_slot(DEFAULT_ACCOUNT_ID);
+        assert!(!vault.active_account().user.logged_in());
+        assert!(!dir.join("session.json").exists());
+        assert!(!dir.join("session.json.bak").exists());
+
+        // 模拟冷启动/覆盖安装后重新加载同目录：不能从 .bak 恢复 default 账号
+        let restarted = AccountVault::new(dir.clone(), http, devices);
+        assert!(!restarted.active_account().user.logged_in());
+        assert_eq!(restarted.list_json()["accounts"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dedups_same_uid_when_profile_synced_after_commit_login() {
         let dir = temp_dir("dedup_after_sync");
         let http = build_http_client(10);
@@ -728,6 +750,78 @@ mod tests {
         assert_eq!(list["accounts"][0]["id"].as_str(), Some(DEFAULT_ACCOUNT_ID));
         // 临时生成的重复槽位目录应已被清理
         assert!(!dir.join("accounts").join(&id2).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_to_guest_preserves_saved_accounts_and_can_switch_back() {
+        let dir = temp_dir("guest");
+        let http = build_http_client(10);
+        let devices = Arc::new(DeviceStore::new(&dir, http.clone()));
+        let vault = AccountVault::new(dir.clone(), http.clone(), devices.clone());
+        let (id_a, _) = vault.commit_login(false, fake_cookies("cookie_a"), Some(&fake_profile("2001", "账号A")));
+        let (id_b, _) = vault.commit_login(true, fake_cookies("cookie_b"), Some(&fake_profile("2002", "账号B")));
+        assert_ne!(id_a, id_b);
+
+        // 切到游客：保留已保存账号与 Cookie，仅切换到独立的 guest 槽位
+        let (guest_id, guest) = vault.switch_to(GUEST_ACCOUNT_ID).unwrap();
+        assert_eq!(guest_id, GUEST_ACCOUNT_ID);
+        assert!(!guest.user.logged_in());
+        assert_eq!(vault.active_id(), GUEST_ACCOUNT_ID);
+        let list = vault.list_json();
+        assert_eq!(list["accounts"].as_array().unwrap().len(), 2);
+        assert!(list["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| !a["active"].as_bool().unwrap_or(true)));
+
+        // 重启后仍停留在游客态，已保存账号完好
+        let vault2 = AccountVault::new(dir.clone(), http.clone(), devices.clone());
+        assert_eq!(vault2.active_id(), GUEST_ACCOUNT_ID);
+        assert_eq!(vault2.list_json()["accounts"].as_array().unwrap().len(), 2);
+
+        // 切回两个已保存账号都正常，Cookie 未丢失
+        let (_, a) = vault.switch_to(id_a.as_str()).unwrap();
+        assert!(a.user.cookie_string().contains("cookie_a"));
+        let (_, b) = vault.switch_to(id_b.as_str()).unwrap();
+        assert!(b.user.cookie_string().contains("cookie_b"));
+        assert_eq!(vault.list_json()["accounts"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logout_default_returns_to_guest_and_keeps_guest_data() {
+        let dir = temp_dir("guest_logout");
+        let http = build_http_client(10);
+        let devices = Arc::new(DeviceStore::new(&dir, http.clone()));
+        let vault = AccountVault::new(dir.clone(), http.clone(), devices);
+        let (id_default, _) = vault.commit_login(false, fake_cookies("cookie_a"), Some(&fake_profile("3001", "账号A")));
+        assert_eq!(id_default, DEFAULT_ACCOUNT_ID);
+        let (id_b, _) = vault.commit_login(true, fake_cookies("cookie_b"), Some(&fake_profile("3002", "账号B")));
+
+        // 游客本地数据落在独立 guest 目录
+        vault.switch_to(GUEST_ACCOUNT_ID).unwrap();
+        let guest_marker = dir.join("accounts").join(GUEST_ACCOUNT_ID).join("guest-keep.txt");
+        std::fs::write(&guest_marker, b"keep").unwrap();
+
+        // 切回 default 并模拟退出（清登录态/本地库 → finish_logout_slot）
+        vault.switch_to(DEFAULT_ACCOUNT_ID).unwrap();
+        vault.active_account().user.clear();
+        vault.active_account().clear_local_library();
+        vault.finish_logout_slot(DEFAULT_ACCOUNT_ID);
+
+        // 退出后应落回真正游客槽位，游客数据目录与其他账号保留
+        assert_eq!(vault.active_id(), GUEST_ACCOUNT_ID);
+        assert!(!vault.active_account().user.logged_in());
+        assert!(guest_marker.exists());
+        let list = vault.list_json();
+        assert_eq!(list["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(list["accounts"][0]["id"].as_str(), Some(id_b.as_str()));
+        let (_, b) = vault.switch_to(&id_b).unwrap();
+        assert!(b.user.cookie_string().contains("cookie_b"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
