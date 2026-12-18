@@ -381,6 +381,8 @@ async fn handle_api(req: &HttpRequest, core: &Arc<AppCore>, sid: &str) -> Result
                         | "download.open"
                         | "download.merge"
                         | "downloads.merge"
+                        | "download.merge.status"
+                        | "downloads.merge.status"
                         | "dns.probe"
                         | "dns.config"
                 )
@@ -435,9 +437,16 @@ async fn handle_api(req: &HttpRequest, core: &Arc<AppCore>, sid: &str) -> Result
         // ---------------- 浏览与推荐 ----------------
         ("GET", "/api/home") => Ok((
             200,
-            core.dispatch_session(sid, "home", json!({ "filterIds": qstr("filterIds") }))
-                .await
-                .map_err(map_err)?,
+            core.dispatch_session(
+                sid,
+                "home",
+                json!({
+                    "filterIds": qstr("filterIds"),
+                    "videoTypePreferences": qstr("videoTypePreferences"),
+                }),
+            )
+            .await
+            .map_err(map_err)?,
         )),
         ("GET", "/api/foryou") => Ok((
             200,
@@ -449,6 +458,7 @@ async fn handle_api(req: &HttpRequest, core: &Arc<AppCore>, sid: &str) -> Result
                     "cell": qstr("cell"),
                     "session": qstr("session"),
                     "filterIds": qstr("filterIds"),
+                    "videoTypePreferences": qstr("videoTypePreferences"),
                 }),
             )
             .await
@@ -995,6 +1005,21 @@ async fn handle_api(req: &HttpRequest, core: &Arc<AppCore>, sid: &str) -> Result
                 core.dispatch_session(sid, "download.merge", body_json(req)).await.map_err(map_err)?,
             ))
         }
+        ("GET", "/api/download/merge/status") | ("GET", "/api/downloads/merge/status") => {
+            if core.session_isolation() {
+                return Err((403, "多用户模式下禁止远程访问离线下载管理".into()));
+            }
+            let tok = {
+                let t = qstr("progressToken");
+                if t.is_empty() { qstr("token") } else { t }
+            };
+            Ok((
+                200,
+                core.dispatch_session(sid, "download.merge.status", json!({ "progressToken": tok }))
+                    .await
+                    .map_err(map_err)?,
+            ))
+        }
         ("GET", "/api/share/resolve") => {
             let q = {
                 let raw = qstr("q");
@@ -1250,6 +1275,14 @@ async fn handle_extended_api(
                 "userId": qstr("userId"),
                 "id": qstr("id"),
                 "fresh": qfresh(),
+            }),
+        ),
+        ("GET", "/api/user/works") => (
+            "user.works",
+            json!({
+                "userId": qstr("userId"),
+                "id": qstr("id"),
+                "cursor": qstr("cursor"),
             }),
         ),
         ("GET", "/api/user/basic-info") => (

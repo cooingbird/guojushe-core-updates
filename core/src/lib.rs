@@ -14,6 +14,7 @@ pub mod http_server;
 pub mod limiter;
 pub mod media_server;
 pub mod models;
+pub mod mp4_merge;
 pub mod runtime;
 pub mod secret;
 pub mod sign;

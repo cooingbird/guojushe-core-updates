@@ -108,8 +108,25 @@ struct Inner {
     last_tasks_mtime: Option<std::time::SystemTime>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeJobStatus {
+    pub token: String,
+    pub series_id: String,
+    pub status: String, // running | completed | failed
+    pub engine: String, // native | ffmpeg
+    pub completed_episodes: usize,
+    pub total_episodes: usize,
+    pub bytes_written: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub output_path: String,
+    pub error: String,
+}
+
 pub struct DownloadManager {
     inner: Arc<Mutex<Inner>>,
+    merge_jobs: Arc<Mutex<HashMap<String, MergeJobStatus>>>,
     limiter: Arc<RateLimiter>,
     client: Client,
     resolver: Arc<dyn SourceResolver>,
@@ -228,6 +245,7 @@ impl DownloadManager {
                 worker_enabled,
                 last_tasks_mtime,
             })),
+            merge_jobs: Arc::new(Mutex::new(HashMap::new())),
             limiter,
             client,
             resolver,
@@ -1040,11 +1058,35 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// 将同一剧集已完成的离线分集 MP4 无损拼接为单一 MP4（依赖系统 `ffmpeg`）。
+    /// 查询整剧合并任务进度（对应 `download.merge.status`）。
+    pub fn merge_status(&self, token: &str) -> Option<MergeJobStatus> {
+        let key = token.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.merge_jobs.lock().unwrap().get(key).cloned()
+    }
+
+    /// 将同一剧集已完成的离线分集 MP4 无损拼接为单一 MP4。
+    ///
+    /// 平台策略：
+    /// - `engine = "auto"`（默认）：Android / iOS 走纯 Rust 原生重封装；桌面优先 `ffmpeg`，未检测到 `ffmpeg` 时自动降级为纯 Rust 原生重封装。
+    /// - `engine = "native"`：强制使用纯 Rust 原生重封装。
+    /// - `engine = "ffmpeg"`：强制使用外部 `ffmpeg`。
     pub fn merge_series(
         &self,
         series_id: &str,
         output_name: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.merge_series_with_options(series_id, output_name, None, None)
+    }
+
+    pub fn merge_series_with_options(
+        &self,
+        series_id: &str,
+        output_name: Option<&str>,
+        engine: Option<&str>,
+        progress_token: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         let sid = series_id.trim();
         if sid.is_empty() {
@@ -1088,59 +1130,188 @@ impl DownloadManager {
         };
         let final_path = out_dir.join(&final_name);
         let tmp_path = out_dir.join(format!(".merge_{sid}_{}.tmp.mp4", Uuid::new_v4().simple()));
-        let list_path = out_dir.join(format!(".concat_{sid}_{}.txt", Uuid::new_v4().simple()));
 
+        let token = progress_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let requested_engine = engine
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+
+        let prefer_native = match requested_engine.as_str() {
+            "native" => true,
+            "ffmpeg" => false,
+            _ => cfg!(any(target_os = "android", target_os = "ios")),
+        };
+
+        let init_engine = if prefer_native { "native" } else { "ffmpeg" };
+        {
+            let mut jobs = self.merge_jobs.lock().unwrap();
+            if jobs.len() > 64 {
+                jobs.retain(|_, v| v.status == "running");
+            }
+            jobs.insert(
+                token.clone(),
+                MergeJobStatus {
+                    token: token.clone(),
+                    series_id: sid.to_string(),
+                    status: "running".into(),
+                    engine: init_engine.into(),
+                    completed_episodes: 0,
+                    total_episodes: completed.len(),
+                    bytes_written: 0,
+                    total_bytes: 0,
+                    percent: 0.0,
+                    output_path: String::new(),
+                    error: String::new(),
+                },
+            );
+        }
+
+        let input_paths: Vec<&Path> = completed
+            .iter()
+            .map(|t| Path::new(t.save_path.as_str()))
+            .collect();
+
+        let used_engine: &'static str;
+        let merge_res: Result<(), String> = if prefer_native {
+            used_engine = "native";
+            self.run_native_merge(&input_paths, &tmp_path, &token)
+        } else {
+            match self.run_ffmpeg_merge(sid, out_dir, &completed, &tmp_path) {
+                Ok(()) => {
+                    used_engine = "ffmpeg";
+                    Ok(())
+                }
+                Err((true, _)) if requested_engine == "auto" => {
+                    // 桌面未安装 ffmpeg 时自动降级到纯 Rust 原生重封装
+                    if let Some(job) = self.merge_jobs.lock().unwrap().get_mut(&token) {
+                        job.engine = "native".into();
+                    }
+                    used_engine = "native";
+                    self.run_native_merge(&input_paths, &tmp_path, &token)
+                }
+                Err((_, msg)) => {
+                    used_engine = "ffmpeg";
+                    Err(msg)
+                }
+            }
+        };
+
+        if let Err(err) = merge_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Some(job) = self.merge_jobs.lock().unwrap().get_mut(&token) {
+                job.status = "failed".into();
+                job.engine = used_engine.into();
+                job.error = err.clone();
+            }
+            return Err(err);
+        }
+
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            let msg = format!("保存合并文件失败: {e}");
+            if let Some(job) = self.merge_jobs.lock().unwrap().get_mut(&token) {
+                job.status = "failed".into();
+                job.error = msg.clone();
+            }
+            msg
+        })?;
+        let total_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(job) = self.merge_jobs.lock().unwrap().get_mut(&token) {
+            job.status = "completed".into();
+            job.engine = used_engine.into();
+            job.completed_episodes = completed.len();
+            job.bytes_written = total_bytes;
+            job.total_bytes = total_bytes;
+            job.percent = 100.0;
+            job.output_path = final_path.to_string_lossy().into_owned();
+        }
+        Ok(serde_json::json!({
+            "seriesId": sid,
+            "count": completed.len(),
+            "outputPath": final_path.to_string_lossy(),
+            "bytes": total_bytes,
+            "engine": used_engine,
+            "progressToken": token,
+        }))
+    }
+
+    fn run_native_merge(
+        &self,
+        inputs: &[&Path],
+        tmp_path: &Path,
+        token: &str,
+    ) -> Result<(), String> {
+        let jobs = self.merge_jobs.clone();
+        let tok = token.to_string();
+        crate::mp4_merge::merge_mp4_files(inputs, tmp_path, move |p| {
+            if let Some(job) = jobs.lock().unwrap().get_mut(&tok) {
+                job.completed_episodes = p.completed_episodes;
+                job.total_episodes = p.total_episodes;
+                job.bytes_written = p.bytes_written;
+                job.total_bytes = p.total_bytes;
+                job.percent = if p.total_bytes > 0 {
+                    ((p.bytes_written as f64 / p.total_bytes as f64) * 100.0).min(99.9)
+                } else {
+                    0.0
+                };
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// 返回 `Err((is_not_found, message))` 便于 `auto` 模式在缺少 `ffmpeg` 时平滑降级。
+    fn run_ffmpeg_merge(
+        &self,
+        sid: &str,
+        out_dir: &Path,
+        completed: &[DownloadTask],
+        tmp_path: &Path,
+    ) -> Result<(), (bool, String)> {
+        let list_path = out_dir.join(format!(".concat_{sid}_{}.txt", Uuid::new_v4().simple()));
         let mut list_content = String::new();
-        for task in &completed {
+        for task in completed {
             list_content.push_str("file '");
             list_content.push_str(&escape_ffmpeg_concat_path(Path::new(&task.save_path)));
             list_content.push_str("'\n");
         }
         std::fs::write(&list_path, list_content.as_bytes())
-            .map_err(|e| format!("写入拼接清单失败: {e}"))?;
+            .map_err(|e| (false, format!("写入拼接清单失败: {e}")))?;
 
         let run = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-            ])
+            .args(["-y", "-f", "concat", "-safe", "0", "-i"])
             .arg(&list_path)
             .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&tmp_path)
+            .arg(tmp_path)
             .output();
         let _ = std::fs::remove_file(&list_path);
 
         let output = match run {
             Ok(out) => out,
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err("未检测到 ffmpeg，无法执行整剧无损合并".into());
+                    return Err((true, "未检测到 ffmpeg，无法执行整剧无损合并".into()));
                 }
-                return Err(format!("启动 ffmpeg 失败: {e}"));
+                return Err((false, format!("启动 ffmpeg 失败: {e}")));
             }
         };
         if !output.status.success() {
-            let _ = std::fs::remove_file(&tmp_path);
             let tail = String::from_utf8_lossy(&output.stderr);
-            let snippet: String = tail.chars().rev().take(240).collect::<String>().chars().rev().collect();
-            return Err(format!("ffmpeg 无损合并失败: {snippet}"));
+            let snippet: String = tail
+                .chars()
+                .rev()
+                .take(240)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            return Err((false, format!("ffmpeg 无损合并失败: {snippet}")));
         }
-        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("保存合并文件失败: {e}")
-        })?;
-        let total_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-        Ok(serde_json::json!({
-            "seriesId": sid,
-            "count": completed.len(),
-            "outputPath": final_path.to_string_lossy(),
-            "bytes": total_bytes,
-        }))
+        Ok(())
     }
 
     pub fn open_location(&self, id: &str) -> Result<(), String> {

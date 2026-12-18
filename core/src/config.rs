@@ -317,6 +317,9 @@ pub struct CoreOptions {
     /// 可选设备画像局部覆盖。
     #[serde(default)]
     pub device_profile: Option<DeviceProfileOverride>,
+    /// 推荐流账号级偏好透传参数（对应上游 `video_type_preferences_str`，缺省 `"[]"`）。
+    #[serde(default)]
+    pub video_type_preferences: Option<String>,
 }
 
 impl CoreOptions {
@@ -362,6 +365,7 @@ impl CoreOptions {
         "defaultCountryCode",
         "updateBaseUrl",
         "deviceProfile",
+        "videoTypePreferences",
     ];
 
     pub fn effective_category_max_rounds(&self) -> usize {
@@ -516,6 +520,11 @@ impl CoreOptions {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_video_type_preferences(&self) -> String {
+        normalize_video_type_preferences_str(self.video_type_preferences.as_deref())
+            .unwrap_or_else(|| "[]".to_string())
     }
 
     /// 合并运行时动态更新的 JSON 补丁，返回 `(已实时生效字段列表, 需重启生效字段列表)`。
@@ -692,6 +701,15 @@ impl CoreOptions {
                     self.update_base_url = Some(t);
                     live.push("updateBaseUrl".into());
                 }
+            }
+        }
+        if let Some(v) = obj.get("videoTypePreferences") {
+            if v.is_null() {
+                self.video_type_preferences = None;
+                live.push("videoTypePreferences".into());
+            } else if let Some(norm) = normalize_video_type_preferences_value(v) {
+                self.video_type_preferences = if norm == "[]" { None } else { Some(norm) };
+                live.push("videoTypePreferences".into());
             }
         }
         if let Some(v) = obj.get("httpTimeoutSecs").and_then(|v| v.as_u64()) {
@@ -1415,6 +1433,34 @@ fn is_safe_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
         && !is_cgnat
         && !is_benchmark
         && !is_reserved
+}
+
+/// 规范化推荐偏好字符串（支持上游 JSON 字符串；空串返回 None）。
+pub fn normalize_video_type_preferences_str(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// 规范化 JSON 值形式的推荐偏好（支持数组/对象直接序列化或透传原始字符串）。
+pub fn normalize_video_type_preferences_value(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            serde_json::to_string(val).ok()
+        }
+        _ => None,
+    }
 }
 
 /// 校验用户/配置传入的外部 HTTP(S) 基址，阻断回环、内网、链路本地与非 HTTP(S) 协议（防 SSRF）。

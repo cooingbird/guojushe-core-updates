@@ -98,10 +98,18 @@ pub struct CastMember {
     pub avatar: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// 红果号账号 ID（主页/作品接口使用，不等同于演员/celebrity ID）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub encrypted_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub intro: String,
+}
+
+/// 收藏/追剧人数：上游详情 `video_data.followed_cnt`，缺失或非法时按 0 处理。
+fn detail_collect_count(vd: &Value) -> i64 {
+    (jnum(&vd["followed_cnt"]) as i64).max(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -139,6 +147,9 @@ pub struct Detail {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tag: String,
     pub plays: i64,
+    /// 收藏/追剧人数（上游 video_data.followed_cnt）
+    #[serde(default)]
+    pub collect_count: i64,
     pub actors: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub author: String,
@@ -1018,6 +1029,7 @@ impl Content {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn for_you(
         &self,
         acct: &Account,
@@ -1026,6 +1038,7 @@ impl Content {
         cursor: &str,
         session: &str,
         filter_ids: &str,
+        video_type_preferences: Option<&str>,
     ) -> Result<(Page, String, String), String> {
         let ch = if matches!(channel, "16" | "36" | "39") {
             channel
@@ -1034,6 +1047,8 @@ impl Content {
         };
         let off = offset.max(0);
         let clean_filter_ids = sanitize_filter_ids(filter_ids, 60);
+        let prefs_str = crate::config::normalize_video_type_preferences_str(video_type_preferences)
+            .unwrap_or_else(|| self.opts().effective_video_type_preferences());
         let (mut cell, mut plan) = (FEED_CELL_ID.to_string(), FEED_PLAN_ID.to_string());
         if ch != "16" {
             cell.clear();
@@ -1062,7 +1077,7 @@ impl Content {
                 ("last_tab_index".into(), "0".into()),
                 ("tab_index".into(), "0".into()),
                 ("req_rank_category_id".into(), "0".into()),
-                ("video_type_preferences_str".into(), "[]".into()),
+                ("video_type_preferences_str".into(), prefs_str.clone()),
                 ("tab_type".into(), ch.into()),
                 ("offset".into(), "0".into()),
                 ("session_id".into(), String::new()),
@@ -1127,7 +1142,7 @@ impl Content {
             ("cell_sub_id".into(), "0".into()),
             ("limit".into(), "0".into()),
             ("need_personal_recommend".into(), "1".into()),
-            ("video_type_preferences_str".into(), "[]".into()),
+            ("video_type_preferences_str".into(), prefs_str),
             ("cell_id".into(), cell.clone()),
             ("plan_id".into(), plan.clone()),
             ("tab_type".into(), ch.into()),
@@ -1552,6 +1567,7 @@ impl Content {
             heat,
             tag: jstr(&vd["video_tag_info"]["text"]),
             plays: jnum(&vd["series_play_cnt"]) as i64,
+            collect_count: detail_collect_count(vd),
             actors,
             author,
             author_id,
@@ -7755,6 +7771,11 @@ fn parse_celebrity_obj(raw: &Value, default_role: &str) -> Option<CastMember> {
         &raw["celebrity_id"],
         &raw["user_id"],
     ]);
+    let user_id = first_nonzero_val_str(&[
+        &ce["user_id"],
+        &base["user_id"],
+        &raw["user_id"],
+    ]);
 
     let mut encrypted_id = first_val_str(&[
         &ce["encrypted_celebrity_id"],
@@ -7775,6 +7796,7 @@ fn parse_celebrity_obj(raw: &Value, default_role: &str) -> Option<CastMember> {
         role: role.trim().to_string(),
         avatar,
         id: id.trim().to_string(),
+        user_id: user_id.trim().to_string(),
         encrypted_id: encrypted_id.trim().to_string(),
         intro: intro.trim().to_string(),
     })
@@ -8025,5 +8047,19 @@ mod serial_status_tests {
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["serialStatus"], "ongoing");
         assert_eq!(v["statusText"], "更新至12集");
+    }
+
+    #[test]
+    fn detail_collect_count_reads_followed_cnt() {
+        assert_eq!(detail_collect_count(&serde_json::json!({"followed_cnt": 1855780})), 1855780);
+        assert_eq!(detail_collect_count(&serde_json::json!({"followed_cnt": "12345"})), 12345);
+        assert_eq!(detail_collect_count(&serde_json::json!({"followed_cnt": -3})), 0);
+        assert_eq!(detail_collect_count(&serde_json::json!({})), 0);
+        let d = Detail {
+            collect_count: 1855780,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["collectCount"], 1855780);
     }
 }

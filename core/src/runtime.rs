@@ -355,7 +355,7 @@ pub fn init_core(cfg: CoreInitConfig) -> Result<Arc<AppCore>, String> {
             if acct.user.logged_in() {
                 acct.flush_dirty_progress().await;
             }
-            let _ = c2.content.for_you(&acct, "16", 0, "", "", "").await;
+            let _ = c2.content.for_you(&acct, "16", 0, "", "", "", None).await;
         });
     }
 
@@ -792,6 +792,7 @@ impl AppCore {
             "download.local" => self.act_download_local(&params),
             "download.open" => self.act_download_open(&params),
             "download.merge" | "downloads.merge" => self.act_download_merge(&params).await,
+            "download.merge.status" | "downloads.merge.status" => self.act_download_merge_status(&params),
 
             // ---------------- 单文件 Core 自更新插槽 ----------------
             "core.update.status" => {
@@ -873,6 +874,7 @@ impl AppCore {
             "book.extra" => self.act_book_extra(acct, params).await,
             "book.directory" => self.act_book_directory(acct, params).await,
             "user.profile" => self.act_user_profile(acct, params).await,
+            "user.works" => self.act_user_works(acct, params).await,
             "user.basic_info" => self.act_user_basic_info(acct, params).await,
             "user.comments" => self.act_user_comments(acct, params).await,
             "user.relations" => self.act_user_relations(acct, params).await,
@@ -1190,6 +1192,10 @@ impl AppCore {
     async fn act_home(&self, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
         let logged = acct.user.logged_in();
         let filter_ids = pstr(params, "filterIds");
+        let video_prefs = params
+            .get("videoTypePreferences")
+            .or_else(|| params.get("video_type_preferences_str"))
+            .and_then(crate::config::normalize_video_type_preferences_value);
         let (hist_res, channels, fy_res) = tokio::join!(
             async {
                 if logged {
@@ -1199,7 +1205,8 @@ impl AppCore {
                 }
             },
             self.content.feed_channels(acct),
-            self.content.for_you(acct, "16", 0, "", "", &filter_ids)
+            self.content
+                .for_you(acct, "16", 0, "", "", &filter_ids, video_prefs.as_deref())
         );
         let cont = hist_res.unwrap_or_else(|_| acct.local_history(12));
         let (page, cell, sess) = fy_res?;
@@ -1218,9 +1225,13 @@ impl AppCore {
         let cell = pstr(params, "cell");
         let session = pstr(params, "session");
         let filter_ids = pstr(params, "filterIds");
+        let video_prefs = params
+            .get("videoTypePreferences")
+            .or_else(|| params.get("video_type_preferences_str"))
+            .and_then(crate::config::normalize_video_type_preferences_value);
         let (page, next_cell, next_sess) = self
             .content
-            .for_you(acct, &ch, offset, &cell, &session, &filter_ids)
+            .for_you(acct, &ch, offset, &cell, &session, &filter_ids, video_prefs.as_deref())
             .await?;
         Ok(json!({
             "page": page,
@@ -2048,6 +2059,15 @@ impl AppCore {
         self.content.user_profile(acct, &uid, fresh).await
     }
 
+    async fn act_user_works(&self, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
+        let uid = {
+            let s = pstr(params, "userId");
+            if s.trim().is_empty() { pstr(params, "id") } else { s }
+        };
+        let cursor = pstr(params, "cursor");
+        self.content.user_works(acct, &uid, &cursor).await
+    }
+
     async fn act_user_basic_info(&self, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
         let uid = {
             let s = pstr(params, "userId");
@@ -2712,15 +2732,33 @@ impl AppCore {
             if s.is_empty() { pstr(params, "id") } else { s }
         };
         let output_name = pstr(params, "outputName");
+        let engine = pstr(params, "engine");
+        let progress_token = {
+            let t = pstr(params, "progressToken");
+            if t.is_empty() { pstr(params, "token") } else { t }
+        };
         let downloader = self.downloader.clone();
         tokio::task::spawn_blocking(move || {
-            downloader.merge_series(
+            downloader.merge_series_with_options(
                 &series_id,
                 if output_name.is_empty() { None } else { Some(output_name.as_str()) },
+                if engine.is_empty() { None } else { Some(engine.as_str()) },
+                if progress_token.is_empty() { None } else { Some(progress_token.as_str()) },
             )
         })
         .await
         .map_err(|e| format!("合并线程执行异常: {e}"))?
+    }
+
+    fn act_download_merge_status(&self, params: &Value) -> Result<Value, String> {
+        let token = {
+            let t = pstr(params, "progressToken");
+            if t.is_empty() { pstr(params, "token") } else { t }
+        };
+        match self.downloader.merge_status(&token) {
+            Some(st) => Ok(serde_json::to_value(st).unwrap()),
+            None => Err("未找到对应的合并进度记录".into()),
+        }
     }
 
     async fn act_share_resolve(&self, params: &Value) -> Result<Value, String> {

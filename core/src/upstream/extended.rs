@@ -10,10 +10,12 @@
 
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::upstream::account::Account;
-use crate::upstream::content::{CacheVal, Content};
+use crate::upstream::content::{CacheVal, Content, Series};
 use crate::upstream::device::{img_url, jnum, jstr, APP_HOST};
 
 fn check_upstream_code(m: &Value, fallback_err: &str) -> Result<(), String> {
@@ -68,6 +70,106 @@ fn first_non_empty(vals: &[&Value]) -> String {
         }
     }
     String::new()
+}
+
+/// 红果号主页作品游标：携带账号、上游 cursor 与第一页查到的作品 tab。
+fn encode_user_works_cursor(user_id: &str, next: &str, tab: i64, sub: i64) -> String {
+    let payload = json!({
+        "u": user_id,
+        "n": next,
+        "w": {"t": tab, "s": sub},
+    });
+    format!("w1.{}", URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes()))
+}
+
+fn decode_user_works_cursor(
+    token: &str,
+    user_id: &str,
+) -> Result<(String, Option<(i64, i64)>), String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Ok((String::new(), None));
+    }
+    let payload = token
+        .strip_prefix("w1.")
+        .ok_or_else(|| "作品游标无效".to_string())?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| "作品游标无效".to_string())?;
+    let value: Value =
+        serde_json::from_slice(&raw).map_err(|_| "作品游标无效".to_string())?;
+    let owner = jstr(&value["u"]);
+    let next = jstr(&value["n"]);
+    if owner != user_id || next.is_empty() {
+        return Err("作品游标无效".to_string());
+    }
+    let tab = if value["w"].is_object() {
+        Some((jnum(&value["w"]["t"]) as i64, jnum(&value["w"]["s"]) as i64))
+    } else {
+        None
+    };
+    Ok((next, tab))
+}
+
+/// 从主页 tab 列表中找到「剧作」对应的 tab/sub_tab。
+fn parse_user_works_tab(m: &Value) -> Option<(i64, i64)> {
+    let data = &m["data"];
+    let mut tabs: Vec<&Value> = data["tabs"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    if tabs.is_empty() && data["hightlight"].is_object() {
+        tabs.push(&data["hightlight"]);
+    }
+    for tab in &tabs {
+        if let Some(subs) = tab["sub_tabs"].as_array() {
+            for sub in subs {
+                if jstr(&sub["name"]).trim() == "剧作" {
+                    return Some((jnum(&tab["tab_type"]) as i64, jnum(&sub["tab_type"]) as i64));
+                }
+            }
+        }
+    }
+    for tab in &tabs {
+        if jstr(&tab["name"]).trim() != "剧作" {
+            continue;
+        }
+        let Some(subs) = tab["sub_tabs"].as_array() else { continue };
+        let Some(first) = subs.first() else { continue };
+        let chosen = subs
+            .iter()
+            .find(|s| jstr(&s["name"]).trim() == "全部")
+            .unwrap_or(first);
+        return Some((jnum(&tab["tab_type"]) as i64, jnum(&chosen["tab_type"]) as i64));
+    }
+    None
+}
+
+fn parse_user_works_page(m: &Value) -> (Vec<Series>, bool, String) {
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(rows) = m["data"]["data_list"].as_array() {
+        for row in rows {
+            let v = &row["video"];
+            let id = jstr(&v["video_id"]).trim().to_string();
+            let title = jstr(&v["common"]["title"]).trim().to_string();
+            if id.is_empty() || id == "0" || title.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            items.push(Series {
+                id,
+                title,
+                cover: img_url(&jstr(&v["common"]["cover"])),
+                episodes: jnum(&v["expand"]["episode_cnt"]) as i32,
+                plays: jnum(&v["stat"]["play_cnt"]) as i64,
+                intro: jstr(&v["common"]["intro"]),
+                category: String::new(),
+                first_vid: String::new(),
+                rank: 0,
+            });
+        }
+    }
+    let info = &m["data"]["common_list_info"];
+    let has_more = info["has_more"].as_bool().unwrap_or_else(|| jnum(&info["has_more"]) > 0.0);
+    let cursor = jstr(&info["cursor"]);
+    (items, has_more, cursor)
 }
 
 fn normalize_hot_item(row: &Value) -> Option<Value> {
@@ -146,6 +248,12 @@ fn normalize_celebrity_user(row: &Value) -> Option<Value> {
         &row["encode_user_id"],
         &row["encrypted_celebrity_id"],
     ]);
+    let user_id = first_non_empty(&[
+        &base["user_id"],
+        &base["user_id_str"],
+        &row["user_id"],
+        &row["user_id_str"],
+    ]);
     if name.is_empty() && actor_id.is_empty() && encode_user_id.is_empty() {
         return None;
     }
@@ -158,6 +266,7 @@ fn normalize_celebrity_user(row: &Value) -> Option<Value> {
     Some(json!({
         "name": name,
         "actorId": actor_id,
+        "userId": user_id,
         "encodeUserId": encode_user_id,
         "avatar": avatar,
         "description": first_non_empty(&[&base["description"], &base["intro"], &row["description"], &row["intro"]]),
@@ -608,6 +717,75 @@ impl Content {
             self.put_cached(key, CacheVal::Json(out.clone()), Duration::from_secs(ttl));
         }
         Ok(out)
+    }
+
+    /// 红果号主页作品列表（`/novel/commentapi/user/profile/{user_id}/v1`）。
+    /// 首次先取主页 tab 找到「剧作」tab，再按游标分页拉取作品。
+    pub async fn user_works(
+        &self,
+        acct: &Account,
+        user_id: &str,
+        cursor: &str,
+    ) -> Result<Value, String> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Err("缺少 userId".into());
+        }
+        if !uid.chars().all(|c| c.is_ascii_digit()) {
+            return Err("用户编号无效".into());
+        }
+        let (next, tab) = decode_user_works_cursor(cursor, uid)?;
+        let path = format!("/novel/commentapi/user/profile/{uid}/v1");
+        let (tab, sub) = match tab {
+            Some(v) => v,
+            None => {
+                let tabs_body = json!({
+                    "aid": 8662,
+                    "comment_source": 1506,
+                    "extra_param": {"enter_source": "12"},
+                    "locate_album_id": "",
+                    "sort": "time_desc",
+                    "target_user_id": uid,
+                });
+                let m = acct.signed(APP_HOST, &path, &[], Some(&tabs_body)).await?;
+                check_upstream_code(&m, "用户作品加载失败")?;
+                match parse_user_works_tab(&m) {
+                    Some(t) => t,
+                    None => {
+                        return Ok(json!({
+                            "items": Vec::<Series>::new(),
+                            "hasMore": false,
+                            "cursor": "",
+                        }));
+                    }
+                }
+            }
+        };
+        let works_body = json!({
+            "comment_source": 1506,
+            "count": 18,
+            "cursor": next,
+            "extra_param": {"is_video_tab_comment": "1"},
+            "locate_post_id": "",
+            "profile_user_type": 0,
+            "sort": "time_desc",
+            "sub_tab_type": sub,
+            "tab_type": tab,
+            "target_user_id": uid,
+        });
+        let w = acct.signed(APP_HOST, &path, &[], Some(&works_body)).await?;
+        check_upstream_code(&w, "用户作品加载失败")?;
+        let (items, has_more, raw_cursor) = parse_user_works_page(&w);
+        let next_cursor = if has_more && !raw_cursor.is_empty() && !items.is_empty() {
+            encode_user_works_cursor(uid, &raw_cursor, tab, sub)
+        } else {
+            String::new()
+        };
+        Ok(json!({
+            "items": items,
+            "hasMore": has_more && !next_cursor.is_empty(),
+            "cursor": next_cursor,
+        }))
     }
 
     /// 用户基础信息（`/reading/user/basic_info/get/v1/`）。
@@ -1470,6 +1648,49 @@ mod tests {
         assert_eq!(map_celeb["description"], "2000年生");
     }
 
+    #[test]
+    fn user_works_cursor_tab_and_page_parse() {
+        let token = encode_user_works_cursor("1581562965275456", "next-1", 8, 100);
+        let (next, tab) = decode_user_works_cursor(&token, "1581562965275456").expect("cursor");
+        assert_eq!(next, "next-1");
+        assert_eq!(tab, Some((8, 100)));
+        assert!(decode_user_works_cursor(&token, "999").is_err());
+        assert_eq!(decode_user_works_cursor("", "1").expect("empty"), (String::new(), None));
+
+        let tabs = json!({
+            "code": 0,
+            "data": {"tabs": [
+                {"name": "作品", "tab_type": 23, "sub_tabs": [
+                    {"name": "剧作", "tab_type": 22}
+                ]}
+            ]}
+        });
+        assert_eq!(parse_user_works_tab(&tabs), Some((23, 22)));
+
+        let works = json!({
+            "code": 0,
+            "data": {
+                "data_list": [{
+                    "video": {
+                        "video_id": "7001",
+                        "common": {"title": "测试剧", "intro": "简介", "cover": "http://p3.byteimg.com/a.jpg"},
+                        "stat": {"play_cnt": 12345},
+                        "expand": {"episode_cnt": 60}
+                    }
+                }],
+                "common_list_info": {"has_more": true, "cursor": "abc"}
+            }
+        });
+        let (items, more, cursor) = parse_user_works_page(&works);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "7001");
+        assert_eq!(items[0].title, "测试剧");
+        assert_eq!(items[0].episodes, 60);
+        assert!(items[0].cover.starts_with("https://"));
+        assert!(more);
+        assert_eq!(cursor, "abc");
+    }
+
     #[tokio::test]
     #[ignore = "requires live upstream network"]
     async fn live_extended_apis_smoke() {
@@ -1563,6 +1784,46 @@ mod tests {
             "ALL 23 LIVE EXTENDED APIs PASSED! hot={}, users={}, creators={}, dir_chapters={}, short_url={}",
             hot["total"], users["total"], creators["total"], dir_res["total"], short["shortUrl"]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live upstream network"]
+    async fn live_user_works_producer_smoke() {
+        use std::sync::Arc;
+        use uuid::Uuid;
+        use crate::config::default_playback_config;
+        use crate::upstream::device::{build_http_client, DeviceStore, UserJar};
+
+        let root = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("target");
+        let dir = root.join(format!("lvguo-works-smoke-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let http = build_http_client(15);
+        let config = default_playback_config();
+        let devices = Arc::new(DeviceStore::new_with_profile(
+            &dir,
+            http.clone(),
+            config.device_profile.clone(),
+        ));
+        let user = Arc::new(UserJar::new(&dir));
+        let acct = Account::new(&dir, http.clone(), devices.clone(), user);
+        let content = Content::new_with_config(http, devices, config);
+
+        let first = content
+            .user_works(&acct, "1581562965275456", "")
+            .await
+            .expect("user_works first page");
+        let items = first["items"].as_array().cloned().unwrap_or_default();
+        println!(
+            "user_works: count={} hasMore={} cursor={} titles={:?}",
+            items.len(),
+            first["hasMore"],
+            first["cursor"],
+            items.iter().map(|s| jstr(&s["title"])).collect::<Vec<_>>()
+        );
+        assert!(!items.is_empty(), "expected producer works");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
