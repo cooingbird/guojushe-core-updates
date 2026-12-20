@@ -3,3 +3,4 @@ pub mod auth;
 pub mod content;
 pub mod device;
 pub mod extended;
+pub mod feed;

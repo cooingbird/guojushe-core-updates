@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "abiVersion": 1,
-  "version": "1.5.1",
-  "notes": "果剧社合并核心 1.5.1（自动合并上游 + calendar.list/预约）",
+  "version": "1.5.2",
+  "notes": "果剧社合并核心 1.5.2（自动合并上游 + calendar.list/预约）",
   "update": true,
   "capabilities": [
     "accounts.list",
@@ -46,15 +46,15 @@
   "artifacts": {
     "android-arm64-v8a": {
       "filename": "liblvguo_core-android-arm64-v8a.so",
-      "url": "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.5.1/liblvguo_core-android-arm64-v8a.so",
-      "sha256": "0a6de42254cec7eacb4bab538be3761a8a48ef240342951c56b02b5a22bfa3de",
-      "size": 5488048
+      "url": "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.5.2/liblvguo_core-android-arm64-v8a.so",
+      "sha256": "afe52609b9f1fbfd301289b7dde3e719e8f964fc795f0b6a89f6fbda00f51860",
+      "size": 5518552
     },
     "android-armeabi-v7a": {
       "filename": "liblvguo_core-android-armeabi-v7a.so",
-      "url": "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.5.1/liblvguo_core-android-armeabi-v7a.so",
-      "sha256": "c84da448f5e777cdb4d54765fbf8f6b86dd6632ebb0e43256da5f6c7813681d5",
-      "size": 3494388
+      "url": "https://github.com/cooingbird/guojushe-core-updates/releases/download/core-v1.5.2/liblvguo_core-android-armeabi-v7a.so",
+      "sha256": "c2dae1d81cd093b2258728533eb16b2a4a1694699d3702a499b9c6832c43ea10",
+      "size": 3516924
     }
   }
 }

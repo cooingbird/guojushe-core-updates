@@ -1259,6 +1259,18 @@ impl Content {
             .await
     }
 
+    /// 刷剧榜单引擎直接取一页原始榜单（不经过多维筛选和自动补页）。
+    pub async fn feed_board_page(
+        &self,
+        cookie: &str,
+        typ: &str,
+        board: &str,
+        offset: i32,
+        session: &str,
+    ) -> Result<Page, String> {
+        self.page(cookie, typ, board, "", offset, session).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn category_page_with_rounds(
         &self,

@@ -477,6 +477,12 @@ async fn handle_api(req: &HttpRequest, core: &Arc<AppCore>, sid: &str) -> Result
             .await
             .map_err(map_err)?,
         )),
+        ("POST", "/api/feed/page") => Ok((
+            200,
+            core.dispatch_session(sid, "feed.page", body_json(req))
+                .await
+                .map_err(map_err)?,
+        )),
         ("GET", "/api/category/options") => Ok((
             200,
             core.dispatch_session(sid, "category.options", json!({ "type": qstr("type") }))

@@ -47,6 +47,7 @@ pub struct AppCore {
     pub updater: Arc<CoreUpdater>,
     pub vault: Arc<AccountVault>,
     pub content: Arc<Content>,
+    pub feed: Arc<crate::upstream::feed::FeedManager>,
     pub downloader: Arc<DownloadManager>,
     pub media_server: Option<Arc<MediaServer>>,
     capabilities: Mutex<HostCapabilities>,
@@ -324,6 +325,7 @@ pub fn init_core(cfg: CoreInitConfig) -> Result<Arc<AppCore>, String> {
         updater,
         vault,
         content,
+        feed: crate::upstream::feed::FeedManager::new(),
         downloader,
         media_server,
         capabilities: Mutex::new(caps),
@@ -745,6 +747,10 @@ impl AppCore {
             "home" => self.act_home(&acct, &params).await,
             "foryou" => self.act_for_you(&acct, &params).await,
             "rank" => self.act_rank(&acct, &params).await,
+            "feed.page" => {
+                let cookie = cookie_of(&acct.user);
+                self.feed.page(&self.content, &acct, &cookie, &params).await
+            }
             "category.options" => self.act_category_options(&acct, &params).await,
             "category.list" => self.act_category_list(&acct, &params).await,
             "search" => self.act_search(&acct, &params).await,
