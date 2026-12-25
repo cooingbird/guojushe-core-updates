@@ -67,6 +67,9 @@ pub struct Series {
     pub first_vid: String,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub rank: i32,
+    /// 上游 video_data.vertical：true=竖屏，false=横屏。
+    #[serde(default)]
+    pub vertical: bool,
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -1351,6 +1354,154 @@ impl Content {
             }
         }
         Ok(out)
+    }
+
+    /// 拉取 landpage/v 的筛选项并归一化成前端可直接渲染的 groups。
+    pub async fn landpage_options(&self, cookie: &str, genre: &str) -> Result<Value, String> {
+        let (scene, genre_value) = crate::upstream::landpage::normalize_genre(genre);
+        let body = crate::upstream::landpage::options_body(scene, genre_value);
+        let m = self
+            .call_dynamic_api(cookie, "landpage", &[], Some(&body))
+            .await?;
+        if jnum(&m["code"]) as i64 != 0 {
+            let msg = jstr(&m["message"]);
+            return Err(if msg.is_empty() {
+                "分类选项加载失败".into()
+            } else {
+                msg
+            });
+        }
+        crate::upstream::landpage::normalize_options(&m["data"])
+    }
+
+    /// 按 landpage/v 的 select_items（字段内 OR、字段间 AND）分页取内容。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn landpage_list(
+        &self,
+        cookie: &str,
+        genre: &str,
+        selected: &HashMap<String, Vec<String>>,
+        filter_ids: &[String],
+        offset: i32,
+        limit: i32,
+        session: &str,
+    ) -> Result<Page, String> {
+        let (scene, genre_value) = crate::upstream::landpage::normalize_genre(genre);
+        let max_limit = limit.clamp(1, 30);
+        let start = offset.max(0);
+        let mut cursor = start;
+        let mut items: Vec<Series> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut filter_list: Vec<String> = filter_ids
+            .iter()
+            .filter(|s| crate::upstream::landpage::valid_series_id(s))
+            .cloned()
+            .collect();
+        if filter_list.len() > 180 {
+            let drop = filter_list.len() - 180;
+            filter_list.drain(0..drop);
+        }
+        for id in &filter_list {
+            seen.insert(id.clone());
+        }
+        let mut session_out = session.to_string();
+        let mut more = false;
+        let mut last_err: Option<String> = None;
+        for _ in 0..4 {
+            if items.len() >= max_limit as usize {
+                break;
+            }
+            let remaining = (max_limit as usize - items.len()).min(18) as i32;
+            let body = crate::upstream::landpage::list_body(
+                scene,
+                genre_value,
+                selected,
+                &filter_list,
+                cursor,
+                remaining,
+                &session_out,
+            );
+            let m = match self
+                .call_dynamic_api(cookie, "landpage", &[], Some(&body))
+                .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    if items.is_empty() {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    break;
+                }
+            };
+            if jnum(&m["code"]) as i64 != 0 {
+                let msg = nz(jstr(&m["message"]), "分类内容加载失败".into());
+                if items.is_empty() {
+                    return Err(msg);
+                }
+                last_err = Some(msg);
+                break;
+            }
+            let data = &m["data"];
+            if !data.is_object() {
+                if items.is_empty() {
+                    return Err("分类内容格式异常".into());
+                }
+                break;
+            }
+            let sess = jstr(&data["session_id"]);
+            if !sess.is_empty() {
+                session_out = sess;
+            }
+            let raw = data["video_data"].as_array().cloned().unwrap_or_default();
+            let consumed = raw.len() as i32;
+            let declared = data["next_offset"].as_i64();
+            let next = crate::upstream::landpage::next_cursor(cursor, consumed, declared);
+            let upstream_more = data["has_more"].as_bool() != Some(false);
+            let mut page_items = Vec::new();
+            let mut page_seen = HashSet::new();
+            collect_series(&data["video_data"], &mut page_items, &mut page_seen);
+            let before = items.len();
+            for it in page_items {
+                if items.len() >= max_limit as usize {
+                    break;
+                }
+                if !seen.insert(it.id.clone()) {
+                    continue;
+                }
+                filter_list.push(it.id.clone());
+                items.push(it);
+            }
+            if filter_list.len() > 180 {
+                let drop = filter_list.len() - 180;
+                filter_list.drain(0..drop);
+            }
+            let progressed = next > cursor;
+            cursor = next;
+            let added = items.len() > before;
+            more = upstream_more && progressed && !items.is_empty();
+            if items.len() >= max_limit as usize {
+                break;
+            }
+            if !upstream_more || !progressed {
+                break;
+            }
+            if consumed == 0 && !added {
+                break;
+            }
+        }
+        if items.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        more = more && !items.is_empty() && cursor > start;
+        Ok(Page {
+            items,
+            next: cursor,
+            more,
+            session: session_out,
+        })
     }
 
     pub async fn detail(&self, cookie: &str, id: &str) -> Result<Detail, String> {
@@ -4110,6 +4261,7 @@ impl Content {
                         plays: 0,
                         first_vid: String::new(),
                         rank: 0,
+                        ..Default::default()
                     });
                 }
                 if show_type != 2 && !name.is_empty() && seen_w.insert(name.clone()) && out.items.len() < 10 {
@@ -4204,6 +4356,7 @@ impl Content {
                     plays: 0,
                     first_vid,
                     rank: 0,
+                    ..Default::default()
                 });
                 if out.len() >= 20 {
                     break;
@@ -5842,6 +5995,10 @@ fn collect_series(v: &Value, out: &mut Vec<Series>, seen: &mut HashSet<String>) 
                         map.get("category_schema").unwrap_or(&Value::Null),
                     )),
                     rank: 0,
+                    vertical: map
+                        .get("vertical")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 });
             }
             for child in map.values() {
@@ -5881,6 +6038,7 @@ fn collect_app_cell(cell: &Value, out: &mut Vec<Series>, seen: &mut HashSet<Stri
                 plays: 0,
                 category: String::new(),
                 rank: 0,
+                ..Default::default()
             });
         }
     }

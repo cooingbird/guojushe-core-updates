@@ -163,6 +163,7 @@ fn parse_user_works_page(m: &Value) -> (Vec<Series>, bool, String) {
                 category: String::new(),
                 first_vid: String::new(),
                 rank: 0,
+                ..Default::default()
             });
         }
     }

@@ -957,6 +957,19 @@ pub fn default_api_configs() -> HashMap<String, ApiEndpointConfig> {
     );
 
     m.insert(
+        "landpage".into(),
+        ApiEndpointConfig {
+            method: "POST".into(),
+            host: primary.clone(),
+            backup_host: backup.clone(),
+            path: "/reading/distribution/category/landpage/v".into(),
+            sign: "v5".into(),
+            query: HashMap::new(),
+            body: None,
+        },
+    );
+
+    m.insert(
         "album_videos".into(),
         ApiEndpointConfig {
             method: "GET".into(),

@@ -516,6 +516,41 @@ async fn handle_api(req: &HttpRequest, core: &Arc<AppCore>, sid: &str) -> Result
                     .map_err(map_err)?,
             ))
         }
+        ("GET", "/api/landpage/options") => Ok((
+            200,
+            core.dispatch_session(sid, "landpage.options", json!({ "genre": qstr("genre") }))
+                .await
+                .map_err(map_err)?,
+        )),
+        ("GET", "/api/landpage") => {
+            let mut selected = serde_json::Map::new();
+            for (k, v) in &q_all {
+                if k == "sel" {
+                    if let Some((grp, opt)) = v.split_once(':') {
+                        let entry = selected
+                            .entry(grp.to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Value::Array(arr) = entry {
+                            arr.push(Value::String(opt.to_string()));
+                        }
+                    }
+                }
+            }
+            let payload = json!({
+                "genre": qstr("genre"),
+                "offset": qint("offset"),
+                "limit": qint("limit"),
+                "session": qstr("session"),
+                "selected": selected,
+                "filterIds": qstr("filterIds"),
+            });
+            Ok((
+                200,
+                core.dispatch_session(sid, "landpage.list", payload)
+                    .await
+                    .map_err(map_err)?,
+            ))
+        }
         ("GET", "/api/search") => Ok((
             200,
             core.dispatch_session(sid, 

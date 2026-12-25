@@ -753,6 +753,8 @@ impl AppCore {
             }
             "category.options" => self.act_category_options(&acct, &params).await,
             "category.list" => self.act_category_list(&acct, &params).await,
+            "landpage.options" => self.act_landpage_options(&acct, &params).await,
+            "landpage.list" => self.act_landpage_list(&acct, &params).await,
             "search" => self.act_search(&acct, &params).await,
             "suggest" => self.act_suggest(&acct, &params).await,
             "detail" => self.act_detail(&acct, &params).await,
@@ -1290,6 +1292,37 @@ impl AppCore {
                 offset,
                 &session,
                 max_rounds,
+            )
+            .await?;
+        Ok(serde_json::to_value(page).unwrap())
+    }
+
+    async fn act_landpage_options(&self, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
+        let genre = pstr(params, "genre");
+        self.content
+            .landpage_options(&cookie_of(&acct.user), &genre)
+            .await
+    }
+
+    async fn act_landpage_list(&self, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
+        let genre = pstr(params, "genre");
+        let offset = params["offset"].as_i64().unwrap_or(0) as i32;
+        let limit = params["limit"].as_i64().unwrap_or(18) as i32;
+        let session = pstr(params, "session");
+        let selected = crate::upstream::landpage::parse_selected(params.get("selected"));
+        let filter_ids = crate::upstream::landpage::parse_string_list(
+            params.get("filterIds").or_else(|| params.get("filter_ids")),
+        );
+        let page = self
+            .content
+            .landpage_list(
+                &cookie_of(&acct.user),
+                &genre,
+                &selected,
+                &filter_ids,
+                offset,
+                limit,
+                &session,
             )
             .await?;
         Ok(serde_json::to_value(page).unwrap())
